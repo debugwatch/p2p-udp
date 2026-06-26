@@ -21,6 +21,19 @@ python3 p2p.py connect
 2. Swap tokens (any chat/email) and paste the other machine's when asked.
 3. Both print `[connected]` — type a line, press Enter, it appears on the other side.
 
+## Run straight from the URL (no clone)
+
+`uv run` executes the single file directly from its raw URL:
+```
+uv run https://raw.githubusercontent.com/debugwatch/p2p-udp/main/p2p.py connect
+```
+No `uv`? This file is pure stdlib, so pipe it into Python — process substitution
+keeps stdin free for pasting the token (a plain `curl | python3` would not):
+```
+python3 <(curl -sL https://raw.githubusercontent.com/debugwatch/p2p-udp/main/p2p.py) connect
+```
+`main` serves the latest commit; put a commit SHA in place of `main` to pin a version.
+
 ## LAN / no-STUN mode
 
 Set `P2P_ADDR=host:port` to skip STUN and advertise that address directly —
