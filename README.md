@@ -30,6 +30,11 @@ P2P_ADDR=127.0.0.1:9001 python3 p2p.py connect   # peer A
 P2P_ADDR=127.0.0.1:9002 python3 p2p.py connect   # peer B
 ```
 
+## Logs
+
+Progress logs (STUN, endpoints, hole-punch probes, traffic) print to **stderr**;
+set `P2P_QUIET=1` to silence them. They never touch the token or chat on stdout.
+
 ## Trade-offs (read this)
 
 - **Plaintext.** No encryption. Anyone on the path can read messages. Want

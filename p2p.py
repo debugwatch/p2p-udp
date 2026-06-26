@@ -13,7 +13,7 @@ Both machines run the same command:
 
 Each prints a short token (your public ip:port, discovered via STUN). Swap
 tokens, paste the other machine's, and you're connected. Type a line and press
-Enter to send it.
+Enter to send it. Progress logs are written to stderr (silence with P2P_QUIET=1).
 
 LAN / testing: set P2P_ADDR=host:port to skip STUN and advertise that address
 (e.g. your LAN ip, or 127.0.0.1:9001 for a local test).
@@ -33,18 +33,29 @@ STUN_HOST, STUN_PORT = "stun.l.google.com", 19302
 STUN_MAGIC = 0x2112A442
 CTRL, DATA = b"\x00", b"\x01"  # packet type prefixes
 
+_T0 = time.monotonic()
+_QUIET = os.environ.get("P2P_QUIET")
+
+
+def log(*parts):
+    if not _QUIET:
+        print(f"[{time.monotonic() - _T0:6.2f}s] [p2p]", *parts, file=sys.stderr, flush=True)
+
 
 def stun_request(sock):
     """Send a STUN Binding Request; return (public_ip, public_port)."""
     txid = os.urandom(12)
     req = struct.pack(">HHI12s", 0x0001, 0, STUN_MAGIC, txid)
-    addr = (socket.gethostbyname(STUN_HOST), STUN_PORT)
+    ip = socket.gethostbyname(STUN_HOST)
+    log(f"STUN: querying {STUN_HOST} ({ip}:{STUN_PORT}) for our public address")
+    addr = (ip, STUN_PORT)
     sock.settimeout(1.0)
-    for _ in range(5):
+    for attempt in range(1, 6):
         sock.sendto(req, addr)
         try:
             data, _ = sock.recvfrom(2048)
         except socket.timeout:
+            log(f"STUN: no reply (attempt {attempt}/5), retrying")
             continue
         got = _parse_stun(data, txid)
         if got:
@@ -90,26 +101,11 @@ def setup_socket():
     if override:  # LAN / test: skip STUN, advertise+bind this address
         host, port = override.rsplit(":", 1)
         sock.bind((host, int(port)))
+        log(f"LAN mode: bound and advertising {host}:{port} (STUN skipped)")
         return sock, (host, int(port))
     sock.bind(("", 0))
+    log(f"bound local UDP socket on port {sock.getsockname()[1]}")
     return sock, stun_request(sock)
-
-
-def hole_punch(sock, peer, timeout=30):
-    """Spray packets at the peer until one comes back, opening the NAT path."""
-    sock.settimeout(0.5)
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            sock.sendto(CTRL + b"syn", peer)
-        except OSError:
-            pass
-        try:
-            sock.recvfrom(2048)
-            return  # heard from the peer -> path is open
-        except socket.timeout:
-            continue
-    raise RuntimeError("could not reach peer (symmetric NAT/firewall? would need a relay)")
 
 
 def read_token(prompt):
@@ -118,41 +114,63 @@ def read_token(prompt):
     return None if line == "" else line.strip()
 
 
-def chat(sock, peer):
-    print("[connected] type a message and press Enter to send\n", flush=True)
+def run_session(sock, peer, timeout=30):
+    """Hole punch and chat. Probe every 0.5s until a packet arrives (path open),
+    then drop to a 15s keepalive. A sender that stops too early would leave the
+    other side waiting, so keepalives continue for the whole session."""
     stop = threading.Event()
+    connected = threading.Event()
 
-    def receiver():
-        sock.settimeout(1.0)
+    def sender():
+        log(f"hole punching: probing {peer[0]}:{peer[1]} every 0.5s until connected")
         while not stop.is_set():
-            try:
-                pkt, _ = sock.recvfrom(65535)
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            if pkt[:1] == DATA:
-                sys.stdout.write("< " + pkt[1:].decode("utf-8", "replace") + "\n")
-                sys.stdout.flush()
-
-    def keepalive():  # keep the NAT mapping alive
-        while not stop.wait(15):
             try:
                 sock.sendto(CTRL + b"ka", peer)
             except OSError:
                 break
+            if connected.is_set():
+                log("send: keepalive -> peer")
+            stop.wait(0.5 if not connected.is_set() else 15)
 
+    def receiver():
+        sock.settimeout(0.5)
+        while not stop.is_set():
+            try:
+                pkt, addr = sock.recvfrom(65535)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if not connected.is_set():
+                log(f"got first packet from {addr[0]}:{addr[1]} -> path open")
+                connected.set()
+            if pkt[:1] == DATA:
+                log(f"recv: {len(pkt) - 1} bytes of chat from peer")
+                sys.stdout.write("< " + pkt[1:].decode("utf-8", "replace") + "\n")
+                sys.stdout.flush()
+            else:
+                log("recv: keepalive/probe from peer")
+
+    threading.Thread(target=sender, daemon=True).start()
     threading.Thread(target=receiver, daemon=True).start()
-    threading.Thread(target=keepalive, daemon=True).start()
+
+    if not connected.wait(timeout):
+        stop.set()
+        raise RuntimeError("could not reach peer (symmetric NAT/firewall? would need a relay)")
+    print("[connected] type a message and press Enter to send\n", flush=True)
     try:
         for line in sys.stdin:
-            sock.sendto(DATA + line.rstrip("\n").encode(), peer)
+            payload = line.rstrip("\n").encode()
+            sock.sendto(DATA + payload, peer)
+            log(f"send: {len(payload)} bytes of chat -> peer")
     finally:
         stop.set()
 
 
 def connect():
+    log("starting (mode: plaintext UDP hole punch)")
     sock, (ip, port) = setup_socket()
+    log(f"our endpoint is {ip}:{port}")
     token = enc_token(ip, port)
     print("\n----- TOKEN (send this to the other machine) -----", flush=True)
     print(token, flush=True)
@@ -161,8 +179,8 @@ def connect():
     if not blob:
         sys.exit("No token given.")
     peer = dec_token(blob)
-    hole_punch(sock, peer)
-    chat(sock, peer)
+    log(f"peer endpoint decoded: {peer[0]}:{peer[1]}")
+    run_session(sock, peer)
 
 
 def connect_cmd():
